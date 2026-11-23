@@ -21,17 +21,18 @@ module DE10_Standard_golden_top #(
   localparam logic [15:0]       MIN_FREQ = 16'd1;
   localparam logic [15:0]       DEF_FREQ = 16'd1000;
   localparam logic [8:0]        TW_1HZ   = 9'd350;
-  localparam int                PW_BUS = 16 + 2 + 3 + 1 + 2;
+  localparam logic [8:0]        SW_DEFAULT = {1'b0, 2'b00, 3'b000, 1'b0, 2'b01};
+  localparam int                PW_BUS = 16 + 2 + 9;
   localparam int                SW_WAIT_CYCLES = 500_000;
-  localparam logic [PW_BUS-1:0] CFG_DEFAULT = {DEF_FREQ, 2'b11, 3'b000, 1'b0, 2'b01};
+  localparam logic [PW_BUS-1:0] CFG_DEFAULT = {DEF_FREQ, 2'b11, SW_DEFAULT};
   logic [PW_BUS-1:0] par_src, cfg_hold, par_12;
   logic              cfg_req, cfg_ack, cfg_sent;
   (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
   logic [1:0]        req_sync, ack_sync, cfg50_reset_sr;
   logic              cfg50_n;
   (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
-  logic [5:0]        sw_meta, sw_sync;
-  logic [5:0]        sw_candidate, sw_stable;
+  logic [8:0]        sw_meta, sw_sync;
+  logic [8:0]        sw_candidate, sw_stable;
   logic [18:0]       sw_count;
   logic              clk_12M, pll_locked;
   logic              rst50_n;
@@ -53,12 +54,16 @@ module DE10_Standard_golden_top #(
   logic [15:0]       q0, q1, q2, q3, q4;
   logic [15:0]       freq_12;
   logic [1:0]        amp_12;
+  logic              filter_enable_12;
+  logic [1:0]        filter_mode_12;
   logic [2:0]        wsel_12;
   logic              noise_12;
   logic [1:0]        duty_12;
   logic [16:0]       cfg_wait;
   logic              start_cfg;
   logic signed [DATA_WIDTH-1:0] dds_wave_out;
+  logic signed [23:0] dds_sample, filtered_sample, dac_sample;
+  logic               frame_start;
 
   // =======================================================
   // 1. PLL & RESET
@@ -73,6 +78,7 @@ module DE10_Standard_golden_top #(
   assign LEDR[3]   = pll_locked;   // [Thêm] Báo PLL đã locked (gốc: LEDR3 không dùng)
   assign LEDR[9:4] = SW[9:4];
   //------------50Mhz Reset------------------------------
+  // 2-FF Synchronnize for Reset
   always_ff @(posedge CLOCK_50 or negedge KEY[0]) begin
     if (!KEY[0]) begin
       rst50_sr <= 2'b00;
@@ -121,8 +127,9 @@ module DE10_Standard_golden_top #(
       amp_ctrl <= 2'b11;
       step_idx <= 2'd0;
     end else begin
-      if (btn_step_tick)
+      if (btn_step_tick) begin
         step_idx <= step_idx + 2'd1;
+      end
       if (btn_up_tick && !btn_down_tick) begin
         if (!mode_amp) begin
           // Tăng tần số, chặn tại MAX_FREQ
@@ -173,28 +180,29 @@ module DE10_Standard_golden_top #(
   // CODEC WM8731 & DATAPATH DDS
   // =======================================================
   // Synchronize physical switches; accept a vector after 10 ms stable.
+  // SW[9]: enable filter, SW[3:2]: {FIR/IIR, baseline/folded}.
   // SW[7:5]: waveform, SW[8]: noise, SW[1:0]: duty (01 = 50%).
   always_ff @(posedge CLOCK_50 or negedge rst50_n) begin
     if (!rst50_n) begin
-      sw_meta <= 6'b000001;
-      sw_sync <= 6'b000001;
+      sw_meta <= SW_DEFAULT;
+      sw_sync <= SW_DEFAULT;
     end else begin
-      sw_meta <= {SW[7:5], SW[8], SW[1:0]};
+      sw_meta <= {SW[9], SW[3:2], SW[7:5], SW[8], SW[1:0]};
       sw_sync <= sw_meta;
     end
   end
   always_ff @(posedge CLOCK_50 or negedge rst50_n) begin
     if (!rst50_n) begin
-      sw_candidate <= 6'b000001;
-      sw_stable <= 6'b000001;
-      sw_count <= '0;
+      sw_candidate <= SW_DEFAULT;
+      sw_stable    <= SW_DEFAULT;
+      sw_count     <= '0;
     end else if (sw_sync != sw_candidate) begin
       sw_candidate <= sw_sync;
-      sw_count <= '0;
+      sw_count     <= '0;
     end else if (sw_count == SW_WAIT_CYCLES-1) begin
-      sw_stable <= sw_candidate;
+      sw_stable    <= sw_candidate;
     end else begin
-      sw_count <= sw_count + 1'b1;
+      sw_count     <= sw_count + 1'b1;
     end
   end
   // Both handshake endpoints share asynchronous assertion on KEY0/lock loss,
@@ -245,7 +253,7 @@ module DE10_Standard_golden_top #(
       cfg_ack <= req_sync[1];
     end
   end
-  assign {freq_12, amp_12, wsel_12, noise_12, duty_12} = par_12;
+  assign {freq_12, amp_12, filter_enable_12, filter_mode_12, wsel_12, noise_12, duty_12} = par_12;
   // Tính tuning word từ giá trị ĐÃ ĐỒNG BỘ
   logic [31:0] tuning_word;
   always_ff @(posedge clk_12M or negedge rst12_n) begin
@@ -280,7 +288,7 @@ module DE10_Standard_golden_top #(
     .i2c_sda   (FPGA_I2C_SDAT),
     .i2c_scl   (FPGA_I2C_SCLK)
   );
-  //================DDS & I2S===========================
+  //================DDS, FILTER & I2S===================
   // [Sửa] Reset dùng rst12_n; noise_en, amp, wave_sel lấy từ bản đã đồng bộ (gốc: SW và amp_ctrl đi thẳng)
   generator_wave #(
     .PHASE_WIDTH (PHASE_WIDTH),
@@ -295,12 +303,22 @@ module DE10_Standard_golden_top #(
     .i_wave_sel    (wsel_12),      // gốc: SW[7:5]
     .o_wave_out    (dds_wave_out)
   );
+
+  // The cores start on a frame boundary. I2S latches their result one frame later.
+  assign dds_sample = dds_wave_out;
+  filter_bank audio_filters (
+    .clk(clk_12M), .rst_n(rst12_n), .sample_tick(frame_start),
+    .mode(filter_mode_12), .x(dds_sample), .y(filtered_sample)
+  );
+  assign dac_sample = filter_enable_12 ? filtered_sample : dds_sample;
+
   i2s_tx_24bit i2s_transmitter (
-    .clk     (clk_12M),
-    .rst_n   (rst12_n),
-    .wave_in (dds_wave_out),
-    .bclk    (AUD_BCLK),
-    .lrclk   (AUD_DACLRCK),
-    .sdata   (AUD_DACDAT)
+    .clk         (clk_12M),
+    .rst_n       (rst12_n),
+    .wave_in     (dac_sample),
+    .bclk        (AUD_BCLK),
+    .lrclk       (AUD_DACLRCK),
+    .sdata       (AUD_DACDAT),
+    .frame_start (frame_start)
   );
 endmodule

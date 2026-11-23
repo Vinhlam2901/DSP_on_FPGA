@@ -11,14 +11,14 @@ Bốn lõi độc lập, synthesizable SystemVerilog:
 
 Đây là số phép nhân mô tả trong RTL, không phải số DSP block vật lý. Baseline
 chưa pipeline; đặc biệt đường tổ hợp qua nhiều biquad có thể dài. Phải kiểm tra
-Fmax/timing và mapping DSP bằng Quartus. Chưa tích hợp với I2S hoặc top Lab 1.
+Fmax/timing và mapping DSP bằng Quartus.
 
 ## Cách đọc bốn bản theo công thức
 
 Các file được chia thành các khối đánh số: hệ số, delay/state, phép tính và
-điều khiển. Đọc phép tính chính trước; các hàm `finish_sample` / `finish_section`
-ở cuối file chỉ thực hiện dịch fixed-point, làm tròn và bão hòa. Không có bộ lọc
-khác ẩn trong các hàm đó.
+điều khiển. Cả bốn lõi dùng module tổ hợp `fixed_point_saturate.sv` để dịch
+fixed-point, làm tròn và bão hòa. Mỗi biquad IIR bật `ROUND_TOWARD_ZERO` cho
+giá trị feedback. Đầu ra FIR và IIR dùng chế độ làm tròn mặc định.
 
 Giữ các parameter và cổng của bản trước để dùng lại hệ số Python. Khi bắt đầu,
 chỉ cần quan tâm `N_TAPS` hoặc `N_SECTIONS` và bộ hệ số; có thể dùng nguyên
@@ -71,7 +71,7 @@ tap=2: acc_next = acc + h[2]*x[n-2]  → xuất kết quả nếu N_TAPS=3
 ```
 
 `acc_next` bao gồm tích đang tính; `acc` chỉ chứa các tích của clock trước.
-Ở tap cuối phải xuất `finish_sample(acc_next)` để không bỏ mất tích cuối.
+Ở tap cuối, khối bão hòa lấy `acc_next` vì giá trị này đã chứa tích cuối.
 `busy=1` trong lúc tính, nên buffer không nhận mẫu mới giữa chừng.
 
 ### 3. IIR baseline — một công thức cho mỗi biquad
@@ -102,7 +102,11 @@ Trong code, năm tích được viết riêng, sau đó cộng đúng dấu củ
 
 ```systemverilog
 assign sum = b0_u + b1_x1 + b2_x2 - a1_y1 - a2_y2;
-assign stage[s+1] = finish_section(sum);
+fixed_point_saturate #(
+  .W_IN(W_ACC), .W_OUT(W_STATE), .SHIFT(F_COEF), .ROUND_TOWARD_ZERO(1'b1)
+) u_section_saturate (
+  .value(sum), .result(stage[s+1])
+);
 ```
 
 `stage[0]` là input đã scale; `stage[s+1]` là output của section s.
@@ -204,6 +208,36 @@ Wrapper ví dụ cố định cổng 24 bit theo cấu hình hiện tại; lõi 
 với các độ rộng khác. Nếu thay đổi spec/width, xuất lại hệ số và sửa wrapper.
 File list `files.f` dùng đường dẫn tính từ project root.
 
+## Chọn bộ lọc trên DE10-Standard
+
+Top Lab 1 đưa tín hiệu DDS sau chỉnh biên độ và thêm nhiễu qua `filter_bank`
+trước khi phát ra DAC. `SW[9] = 0` phát trực tiếp sóng DDS. Gạt `SW[9] = 1`
+để bật lọc, rồi chọn bằng `SW[3:2]`.
+
+| `SW[3:2]` | Bộ lọc |
+|---|---|
+| `00` | FIR baseline |
+| `01` | FIR folded |
+| `10` | IIR baseline |
+| `11` | IIR folded |
+
+Top nhận thiết lập sau khi các switch ổn định khoảng 10 ms. Cả bốn lõi nhận
+cùng một mẫu mỗi frame I²S, tương ứng 48 kHz với MCLK 12.288 MHz. DAC lấy kết
+quả lọc ở frame kế tiếp. Mỗi lõi duy trì lịch sử mẫu, kể cả khi DAC đang phát
+trực tiếp từ DDS. Quartus tổng hợp cả bốn lõi để có thể chuyển mode lúc chạy.
+
+Thêm các nguồn trong `filter/files.f` và đường dẫn include `filter/coeffs` vào
+project Quartus đang dùng top Lab 1. Chạy các lệnh sau từ project root để mô
+phỏng top với Xcelium.
+
+```sh
+mkdir -p wave_generator/02_sim
+cd wave_generator/02_sim
+xrun -sv +define+LAB_SIM_PLL -f ../files.f ../01_tb/wave_tb.sv
+```
+
+## Xuất lại hệ số
+
 Xuất lại hệ số từ project root:
 
 ```sh
@@ -244,7 +278,7 @@ Accumulator mặc định có độ rộng bảo thủ để chứa tổng các 
 trong miền signed đã khai báo. Nếu override W_ACC nhỏ hơn mặc định, người dùng
 phải chứng minh tổng và các tổng trung gian không tràn; không có saturation bên
 trong accumulator. Sự tràn accumulator sẽ khiến output sai dù đầu ra có saturate.
-Rounding bias dùng thêm một bit. Khi đổi hệ số IIR, kiểm tra lại cực sau lượng tử,
+Khối làm tròn dùng `W_ACC + 1` bit để cộng bias. Khi đổi hệ số IIR, kiểm tra lại cực sau lượng tử,
 headroom và limit cycle; tham số hóa phần cứng không bảo đảm mọi bộ hệ số ổn định.
 
 ## Kiểm tra

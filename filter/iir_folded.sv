@@ -70,9 +70,20 @@ module iir_folded #(
   // 4. MAC dùng chung và output section. Tích signed tự mở rộng dấu.
   logic signed [W_ACC-1:0] product, acc, acc_next;
   wire signed [W_STATE-1:0] section_output;
+  wire signed [W_OUT-1:0] sample_output;
   assign product = coefficient * sample;
   assign acc_next = subtract ? acc - product : acc + product;
-  assign section_output = finish_section(acc_next);
+
+  fixed_point_saturate #(
+    .W_IN(W_ACC), .W_OUT(W_STATE), .SHIFT(F_COEF), .ROUND_TOWARD_ZERO(1'b1)
+  ) u_section_saturate (
+    .value(acc_next), .result(section_output)
+  );
+  fixed_point_saturate #(
+    .W_IN(W_STATE), .W_OUT(W_OUT), .SHIFT(INPUT_SHIFT), .W_CALC(W_ACC + 1)
+  ) u_output_saturate (
+    .value(section_output), .result(sample_output)
+  );
 
   // 5. Điều khiển: nhận mẫu -> năm tích -> section tiếp theo hoặc output.
   assign in_ready = rst_n && !busy;
@@ -115,7 +126,7 @@ module iir_folded #(
             acc <= '0;
             step <= B0_U;
             if (section == N_SECTIONS-1) begin
-              y <= finish_sample(section_output);
+              y <= sample_output;
               out_valid <= 1'b1;
               busy <= 1'b0;
             end else begin
@@ -128,42 +139,4 @@ module iir_folded #(
       end
     end
   end
-
-  // Fixed-point conversion only. The filter equations are above this block.
-  localparam logic signed [W_ACC:0] ONE = 1;
-  localparam logic signed [W_ACC:0] NEGATIVE_BIAS = (ONE <<< F_COEF) - 1;
-  localparam logic signed [W_ACC:0] MAX_STATE = (ONE <<< (W_STATE - 1)) - 1;
-  localparam logic signed [W_ACC:0] MIN_STATE = -(ONE <<< (W_STATE - 1));
-  localparam logic signed [W_ACC:0] MAX_OUT = (ONE <<< (W_OUT - 1)) - 1;
-  localparam logic signed [W_ACC:0] MIN_OUT = -(ONE <<< (W_OUT - 1));
-  localparam logic signed [W_ACC:0] OUTPUT_BIAS =
-      (INPUT_SHIFT == 0) ? 0 : (ONE <<< (INPUT_SHIFT - 1));
-
-  // v[n] = saturate(sum / 2^F_COEF), rounding toward zero.
-  // For a negative sum, adding 2^F_COEF-1 before >>> implements this rounding.
-  function automatic logic signed [W_STATE-1:0] finish_section(
-      input logic signed [W_ACC-1:0] sum);
-    logic signed [W_ACC:0] scaled;
-    begin
-      scaled = sum;
-      if (scaled < 0) scaled = scaled + NEGATIVE_BIAS;
-      scaled = scaled >>> F_COEF;
-      if      (scaled > MAX_STATE) finish_section = MAX_STATE;
-      else if (scaled < MIN_STATE) finish_section = MIN_STATE;
-      else                         finish_section = scaled;
-    end
-  endfunction
-
-  // Undo the input scaling, then round and saturate to the DAC width.
-  function automatic logic signed [W_OUT-1:0] finish_sample(
-      input logic signed [W_STATE-1:0] value);
-    logic signed [W_ACC:0] scaled;
-    begin
-      scaled = value;
-      scaled = (scaled + OUTPUT_BIAS) >>> INPUT_SHIFT;
-      if      (scaled > MAX_OUT) finish_sample = MAX_OUT;
-      else if (scaled < MIN_OUT) finish_sample = MIN_OUT;
-      else                       finish_sample = scaled;
-    end
-  endfunction
 endmodule

@@ -6,7 +6,8 @@ module i2s_tx_24bit (
 	input  logic [23:0] wave_in,
 	output logic        bclk,
 	output logic        lrclk,
-	output logic        sdata
+	output logic        sdata,
+	output wire         frame_start
 );
 	localparam integer DIV_BCLK = 2;
 	localparam integer CNT_W    = (DIV_BCLK <= 1) ? 1 : $clog2(DIV_BCLK);
@@ -19,6 +20,8 @@ module i2s_tx_24bit (
 	logic [23:0] frame_sample;
 	logic [23:0] left_shift;
 	logic [23:0] right_shift;
+	// Strobe in the MCLK domain on the edge that latches the next frame.
+	assign frame_start = rst_n && (bclk_div_cnt == DIV_BCLK-1) && bclk && (bit_pos == 6'd0);
 	always_ff @(posedge clk or negedge rst_n) begin
 		if (!rst_n) begin
 			bclk_div_cnt <= '0;

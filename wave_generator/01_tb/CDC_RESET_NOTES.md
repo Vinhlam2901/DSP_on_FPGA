@@ -3,7 +3,7 @@ CDC/reset verification
 
 Run bounded logical checks from the project root:
 
-    python3 01_tb/check_cdc_reset.py
+    python3 wave_generator/01_tb/check_cdc_reset.py
 
 Requires Yosys. Five checks cover initial configuration, lock loss during a
 transfer, changes while transferring, retention of frequency across lock loss,
@@ -16,8 +16,8 @@ RTL elaboration/check was also run with the vendor PLL treated as a black box.
 PLL
 ---
 
-Synthesis uses the restored altera_pll IP by default. Behavioral simulation must
-define LAB_SIM_PLL (added to 02_sim/flist and its makefile generator):
+Synthesis uses the restored altera_pll IP by default. Define `LAB_SIM_PLL` for
+behavioral simulation using the source list in `wave_generator/files.f`.
 
     +define+LAB_SIM_PLL
 
@@ -29,7 +29,9 @@ environment, so the full waveform testbench has not been simulated here.
 Controls
 --------
 
-SW[7:5] selects waveform; SW[8] enables noise; SW[1:0] selects duty:
+SW[9] enables the audio filter. SW[3:2] selects FIR baseline, FIR folded,
+IIR baseline or IIR folded in binary order. SW[7:5] selects waveform,
+SW[8] enables noise, and SW[1:0] selects duty.
 00 = 25%, 01 = 50%, 10 = 75%, 11 = near 100% (generator-specific).
 This vector must remain stable for approximately 10 ms before it is sent.
 KEY0 resets all user settings. PLL lock loss resets audio and both handshake

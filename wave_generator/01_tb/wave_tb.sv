@@ -71,6 +71,7 @@ module tb_DE10_Standard_golden_top;
   // 5. KỊCH BẢN MÔ PHỎNG (TESTCASES)
   // =======================================================
   initial begin
+    logic [23:0] expected_sample;
     // Khởi tạo trạng thái ban đầu
     KEY = 4'b1111; // Active-low: 1111 là không nhấn nút
     SW  = 10'b0;   // Tắt toàn bộ switch
@@ -103,7 +104,7 @@ module tb_DE10_Standard_golden_top;
       $display("[%0t ns] Mode Sóng = %0d (SW[7:5] = 3'b%03b) | Nhiễu = TẮT", $time, wave, wave[2:0]);
 
       // Wait for the 10 ms switch filter and the configuration handshake.
-      wait (dut.sw_stable === {SW[7:5], SW[8], SW[1:0]});
+      wait (dut.sw_stable[5:0] === {SW[7:5], SW[8], SW[1:0]});
       wait ({dut.wsel_12, dut.noise_12, dut.duty_12} ===
             {SW[7:5], SW[8], SW[1:0]});
       // Observe three waveform periods after configuration arrives.
@@ -124,11 +125,23 @@ module tb_DE10_Standard_golden_top;
       $display("[%0t ns] Mode Sóng = %0d (SW[7:5] = 3'b%03b) | Nhiễu = BẬT", $time, wave, wave[2:0]);
 
       // Wait for the 10 ms switch filter and the configuration handshake.
-      wait (dut.sw_stable === {SW[7:5], SW[8], SW[1:0]});
+      wait (dut.sw_stable[5:0] === {SW[7:5], SW[8], SW[1:0]});
       wait ({dut.wsel_12, dut.noise_12, dut.duty_12} ===
             {SW[7:5], SW[8], SW[1:0]});
       // Observe three waveform periods after configuration arrives.
       #(3 * WAVE_PERIOD_NS);
+    end
+
+    // Chuyển từng mode bằng switch, rồi kiểm tra mẫu được chốt vào frame I2S.
+    SW[9] = 1'b1;
+    for (int mode = 0; mode < 4; mode++) begin
+      SW[3:2] = mode[1:0];
+      wait (dut.filter_enable_12 && dut.filter_mode_12 == mode[1:0]);
+      do @(posedge AUD_XCK); while (!dut.frame_start);
+      expected_sample = dut.audio_filters.filtered[mode];
+      @(negedge AUD_XCK);
+      if (dut.i2s_transmitter.frame_sample !== expected_sample)
+        $fatal(1, "I2S frame sample mismatch for filter mode %0d", mode);
     end
 
     // =====================================================

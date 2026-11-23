@@ -52,3 +52,25 @@ module filter_example #(
     end
   end
 endmodule
+
+// Process every audio sample in all four cores so their history stays current.
+// Read y at the next frame boundary, after all four cores have finished.
+module filter_bank (
+  input  logic               clk, rst_n, sample_tick,
+  input  logic [1:0]         mode, // {USE_IIR, FOLDED}
+  input  logic signed [23:0] x,
+  output wire signed [23:0]  y
+);
+  wire [3:0] ready;
+  wire signed [23:0] filtered [0:3];
+  wire accept_sample = sample_tick && (&ready);
+
+  for (genvar i = 0; i < 4; i = i + 1) begin : filters
+    filter_example #(.USE_IIR(i[1]), .FOLDED(i[0])) core (
+      .clk(clk), .rst_n(rst_n), .in_valid(accept_sample), .in_ready(ready[i]),
+      .x(x), .out_valid(), .y(filtered[i])
+    );
+  end
+
+  assign y = filtered[mode];
+endmodule

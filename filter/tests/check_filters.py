@@ -64,7 +64,8 @@ def check(work, name, h, b, a, wi, wc, ff, fi, guard):
           np.clip(np.convolve(x,h)[:len(x)], -limit, limit-1))
     yi = iir_golden(x,b,a,frac=fi,guard=guard,w_state=ws,w_out=wi,w_in=wi)
     (work/'vectors.txt').write_text(''.join(f'{int(u)} {int(f)} {int(i)}\n' for u,f,i in zip(x,yf,yi)))
-    script = (f'read_verilog -sv {ROOT}/filter/fir_baseline.sv {ROOT}/filter/fir_folded.sv '
+    script = (f'read_verilog -sv {ROOT}/filter/fixed_point_saturate.sv '
+              f'{ROOT}/filter/fir_baseline.sv {ROOT}/filter/fir_folded.sv '
               f'{ROOT}/filter/iir_baseline.sv {ROOT}/filter/iir_folded.sv top.sv; '
               'hierarchy -check -top testtop; proc; opt; check -assert; write_cxxrtl model.cpp')
     run(['yosys','-Q','-T','-p',script],work)

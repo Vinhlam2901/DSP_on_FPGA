@@ -50,7 +50,14 @@ module fir_baseline #(
       sum = sum + h[k] * x_delay[k-1];
   end
 
-  // 4. Thanh ghi output. Hàm làm tròn/bão hòa nằm ở cuối file.
+  // 4. Làm tròn, bão hòa và chốt output.
+  wire signed [W_OUT-1:0] sample_output;
+  fixed_point_saturate #(
+    .W_IN(W_ACC), .W_OUT(W_OUT), .SHIFT(F_COEF)
+  ) u_output_saturate (
+    .value(sum), .result(sample_output)
+  );
+
   assign in_ready = rst_n;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -59,27 +66,8 @@ module fir_baseline #(
     end else begin
       out_valid <= in_valid && in_ready;
       if (in_valid && in_ready) begin
-        y <= finish_sample(sum);
+        y <= sample_output;
       end
     end
   end
-
-  // Fixed-point output: y = saturate((sum + rounding_bias) >>> F_COEF).
-  // Signed assignment extends the sign automatically; no manual concatenation.
-  localparam logic signed [W_ACC:0] ONE = 1;
-  localparam logic signed [W_ACC:0] ROUND_BIAS = (F_COEF == 0) ? 0 : (ONE <<< (F_COEF - 1));
-  localparam logic signed [W_ACC:0] MAX_OUT = (ONE <<< (W_OUT - 1)) - 1;
-  localparam logic signed [W_ACC:0] MIN_OUT = -(ONE <<< (W_OUT - 1));
-
-  function automatic logic signed [W_OUT-1:0] finish_sample(
-      input logic signed [W_ACC-1:0] sum);
-    logic signed [W_ACC:0] scaled;
-    begin
-      scaled = sum;
-      scaled = (scaled + ROUND_BIAS) >>> F_COEF;
-      if      (scaled > MAX_OUT) finish_sample = MAX_OUT;
-      else if (scaled < MIN_OUT) finish_sample = MIN_OUT;
-      else                       finish_sample = scaled;
-    end
-  endfunction
 endmodule

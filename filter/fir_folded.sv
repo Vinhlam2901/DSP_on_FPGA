@@ -45,6 +45,13 @@ module fir_folded #(
   assign product = h[tap] * x_delay[tap];
   assign acc_next = acc + product;
 
+  wire signed [W_OUT-1:0] sample_output;
+  fixed_point_saturate #(
+    .W_IN(W_ACC), .W_OUT(W_OUT), .SHIFT(F_COEF)
+  ) u_output_saturate (
+    .value(acc_next), .result(sample_output)
+  );
+
   // 4. Điều khiển: nhận mẫu -> tap 0 -> tap 1 -> ... -> tap cuối -> output.
   assign in_ready = rst_n && !busy;
   always_ff @(posedge clk or negedge rst_n) begin
@@ -63,7 +70,7 @@ module fir_folded #(
       end else if (busy) begin
         if (tap == N_TAPS-1) begin
           // Phải cộng cả tích CUỐI, vì acc chưa chứa tích này.
-          y <= finish_sample(acc_next);
+          y <= sample_output;
           out_valid <= 1'b1;
           busy <= 1'b0;
         end else begin
@@ -73,24 +80,4 @@ module fir_folded #(
       end
     end
   end
-
-  // Fixed-point output: y = saturate((sum + rounding_bias) >>> F_COEF).
-  // Signed assignment extends the sign automatically; no manual concatenation.
-  localparam logic signed [W_ACC:0] ONE = 1;
-  localparam logic signed [W_ACC:0] ROUND_BIAS =
-      (F_COEF == 0) ? 0 : (ONE <<< (F_COEF - 1));
-  localparam logic signed [W_ACC:0] MAX_OUT = (ONE <<< (W_OUT - 1)) - 1;
-  localparam logic signed [W_ACC:0] MIN_OUT = -(ONE <<< (W_OUT - 1));
-
-  function automatic logic signed [W_OUT-1:0] finish_sample(
-      input logic signed [W_ACC-1:0] sum);
-    logic signed [W_ACC:0] scaled;
-    begin
-      scaled = sum;
-      scaled = (scaled + ROUND_BIAS) >>> F_COEF;
-      if      (scaled > MAX_OUT) finish_sample = MAX_OUT;
-      else if (scaled < MIN_OUT) finish_sample = MIN_OUT;
-      else                       finish_sample = scaled;
-    end
-  endfunction
 endmodule
