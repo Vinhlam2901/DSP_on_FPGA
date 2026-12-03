@@ -1,6 +1,7 @@
 module DE10_Standard_golden_top #(
   parameter int PHASE_WIDTH = 10,  // Số bit biểu diễn góc pha (2^10 = 1024 mẫu góc)
-  parameter int DATA_WIDTH  = 24
+  parameter int DATA_WIDTH  = 24,
+  parameter bit LAB3_EQ_EN = 1'b0
 )(
   input  logic        CLOCK_50,
   input  logic [3:0]  KEY,
@@ -180,8 +181,9 @@ module DE10_Standard_golden_top #(
   // CODEC WM8731 & DATAPATH DDS
   // =======================================================
   // Synchronize physical switches; accept a vector after 10 ms stable.
-  // SW[9]: enable filter, SW[3:2]: {FIR/IIR, baseline/folded}.
-  // SW[7:5]: waveform, SW[8]: noise, SW[1:0]: duty (01 = 50%).
+  // SW[9] selects processing over bypass. In LAB 2, SW[3:2] selects the filter
+  // and SW[1:0] sets duty. In LAB 3, SW[3:1] independently boosts bass/mid/treble.
+  // SW[7:5] selects the waveform and SW[8] enables noise in both modes.
   always_ff @(posedge CLOCK_50 or negedge rst50_n) begin
     if (!rst50_n) begin
       sw_meta <= SW_DEFAULT;
@@ -299,7 +301,7 @@ module DE10_Standard_golden_top #(
     .i_noise_en    (noise_12),     // gốc: SW[8]
     .i_tuning_word (tuning_word),
     .i_amp_ctrl    (amp_12),       // gốc: amp_ctrl
-    .i_duty_ctrl   (duty_12),
+    .i_duty_ctrl   (LAB3_EQ_EN ? 2'b01 : duty_12),
     .i_wave_sel    (wsel_12),      // gốc: SW[7:5]
     .o_wave_out    (dds_wave_out)
   );
@@ -310,7 +312,36 @@ module DE10_Standard_golden_top #(
     .clk(clk_12M), .rst_n(rst12_n), .sample_tick(frame_start),
     .mode(filter_mode_12), .x(dds_sample), .y(filtered_sample)
   );
-  assign dac_sample = filter_enable_12 ? filtered_sample : dds_sample;
+  if (LAB3_EQ_EN) begin : gen_lab3_eq
+    localparam logic [4:0] EQ_GAIN_UNITY = 5'd12;
+    localparam logic [4:0] EQ_GAIN_BOOST = 5'd18;
+    logic eq_ready;
+    logic eq_valid;
+    logic [23:0] eq_sample;
+
+    // All switches here arrive through the existing coherent configuration handshake.
+    // Run the EQ during bypass too, so turning SW[9] on uses a populated delay line.
+    // Accept at frame_start (E0), publish at E254, and let TX latch at the next
+    // frame_start (E256). eq_sample holds between results, including the first frame.
+    m_lab3_eq audio_equalizer (
+      .i_clk_core    (clk_12M),
+      .i_rst_n_core  (rst12_n),
+      .i_valid       (frame_start),
+      .i_sample      (dds_sample),
+      .o_ready       (eq_ready),
+      .i_gain_bass   (filter_mode_12[1] ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
+      .i_gain_mid    (filter_mode_12[0] ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
+      .i_gain_treble (duty_12[1]        ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
+      .o_valid       (eq_valid),
+      .o_sample      (eq_sample),
+      .o_bass        (),
+      .o_mid         (),
+      .o_treble      ()
+    );
+    assign dac_sample = filter_enable_12 ? eq_sample : dds_sample;
+  end else begin : gen_lab2_dac
+    assign dac_sample = filter_enable_12 ? filtered_sample : dds_sample;
+  end
 
   i2s_tx_24bit i2s_transmitter (
     .clk         (clk_12M),

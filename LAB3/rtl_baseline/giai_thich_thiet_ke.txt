@@ -1,0 +1,200 @@
+LAB 3 AUDIO EQUALIZER — THIẾT KẾ RTL VÀ TRẠNG THÁI FPGA
+=======================================================
+
+1. Có thể nạp lên FPGA ngay chưa?
+
+   Chưa có file .sof để nạp. Bản hiện tại là lõi equalizer PCM mono với giao
+   tiếp song song 24 bit. Xcelium đã mô phỏng đúng từng bit và Yosys đã kiểm tra
+   được cấu trúc logic. Các kết quả đó xác nhận hành vi của lõi trong mô phỏng.
+   Chúng chưa xác nhận ánh xạ chân, tài nguyên, timing hay đường âm thanh trên bo.
+
+   Các file hiện có trong workspace cho DE10 Standard gồm top bộ tạo sóng, PLL,
+   khối cấu hình codec bằng I²C, bộ phát I²S 24 bit và file ràng buộc wg.sdc.
+   Top này dùng nguồn DDS và có hai cấu hình. LAB3_EQ_EN=0 dùng filter_bank
+   của LAB 2; LAB3_EQ_EN=1 đưa DDS qua m_lab3_eq rồi tới I²S TX. Top chưa có
+   cổng AUD_ADCDAT. Trong workspace chưa thấy project
+   Quartus .qpf/.qsf hoặc file .sof cho LAB 3. Lệnh quartus_sh và quartus_pgm
+   cũng không có trong PATH của phiên làm việc.
+
+   Có hai cách kiểm tra trên bo, với mạch bao khác nhau:
+
+   a. Phát thử từ nguồn nội bộ. Giữ PLL, cấu hình codec và I²S TX của DE10.
+      Cấu hình LAB3_EQ_EN=1 đã nối EQ giữa DDS và đầu phát. Mỗi frame_start
+      đưa một mẫu vào EQ. TX chốt kết quả ở frame_start kế tiếp. SW9 chọn EQ
+      hoặc bypass; SW3, SW2 và SW1 chọn 0/+6 dB cho bass, mid và treble.
+
+   b. Demo đầu vào âm thanh theo đề LAB 3. Bổ sung chân và khối nhận I²S từ
+      ADC, cấu hình đường vào codec, chọn luồng mono và đưa mỗi từ PCM đầy đủ
+      vào EQ. Kiểm tra pha giữa lúc RX nhận đủ mẫu, lúc EQ có kết quả và lúc TX
+      chốt frame. Nếu các khối ở những miền clock khác nhau, thiết kế đường
+      chuyển miền clock cho dữ liệu và điều khiển. Top TX hiện tại phát cùng một
+      mẫu mono cho cả hai kênh. Xử lý stereo độc lập cần lịch xử lý hoặc lõi thứ hai.
+
+   Để tạo file nạp cho một trong hai cách, cần chọn đúng FPGA, đặt top cấp bo,
+   thêm các nguồn RTL và đường dẫn include handover/coeffs vào Quartus, gán
+   pin và chuẩn điện I/O, rồi chạy tổng hợp, Fitter, TimeQuest và Assembler.
+   Kiểm tra đường dữ liệu ở clock xử lý khoảng 12,288 MHz (chu kỳ 81,38 ns),
+   ràng buộc I/O theo cấu hình codec và kiểm tra tài nguyên còn đủ trên chip.
+   Sau khi Quartus tạo .sof, mới nạp bằng Programmer qua JTAG và kiểm tra trên bo.
+
+2. Từ các thiết kế LAB 2 đến cấu trúc LAB 3
+
+   Đề LAB 3 yêu cầu ba band bass, mid, treble với gain điều chỉnh độc lập.
+   Tài liệu kiến trúc LAB 3 chọn hai bộ lọc thông thấp (LPF) đáp ứng xung hữu hạn
+   (FIR) đồng pha. Các hệ số fixed-point đã có trong handover. RTL lấy cấu
+   trúc bộ đếm tap và vòng tích lũy từ ý tưởng ở filter/fir_folded.sv. Bản
+   filter/fir_baseline.sv giúp đối chiếu phương trình tích chập trực tiếp,
+   còn filter/fixed_point_saturate.sv là tham chiếu cho làm tròn và bão hòa.
+
+   Phân cấp RTL:
+
+     m_lab3_eq
+       +-- m_lab3_eq_split   nhận PCM, dịch lịch sử, chạy hai FIR, tách band
+       +-- m_lab3_eq_mix     chốt gain, nhân, cộng, làm tròn và giới hạn PCM
+
+   Đường dữ liệu theo từng mẫu đã nhận:
+
+                     +--> LPF 250 Hz --> L --> bass = L ------------+ --> x gB
+     x[n] --> chung -+--> LPF   4 kHz -> H --> mid = H - L ----------+ --> x gM
+           503 mẫu   +--> x[n-251] ---------> treble = x[n-251] - H -+ --> x gT
+
+     Ba tích gain --> cộng --> làm tròn --> bão hòa --> y[n]
+
+   LPF 250 Hz cho phần tần số thấp. LPF 4 kHz cho cả phần thấp và phần giữa.
+   Lấy H - L để bỏ phần thấp và giữ phần giữa. Lấy tín hiệu gốc đã trễ trừ H
+   để giữ phần cao. Các bộ lọc có dải chuyển tiếp quanh điểm giao, vì vậy mỗi
+   band không phải một bộ lọc lý tưởng có biên thẳng đứng.
+
+   Bộ lọc thấp dài 503 tap, có tâm tại chỉ số (503 - 1)/2 = 251. Bộ lọc cao
+   dài 49 tap và được chèn 227 số 0 mỗi bên. Trong kernel dài 503, các tap của
+   bộ lọc này nằm tại 227..275, tâm là 227 + 24 = 251. Hai FIR đều đối xứng
+   quanh cùng tâm, nên phép trừ dùng các tín hiệu có cùng trễ nhóm.
+
+   Tính chất kiểm tra quan trọng, kể cả sau khi L và H được lượng tử:
+
+     bass + mid + treble = L + (H - L) + (x[n-251] - H) = x[n-251]
+
+   Vì thế, khi cả ba gain bằng 0 dB, y[n] bằng x[n-251] đúng từng bit.
+
+3. m_lab3_eq_split — đường trễ, bộ đếm và hai MAC
+
+   Ở cạnh nhận mẫu, reg_delay[0] nhận x[n] và các mục còn lại dịch một vị trí.
+   Sau cạnh này, reg_delay[k] chứa x[n-k]. Lịch sử giữ nguyên giữa hai lần nhận
+   mẫu. Reset đưa toàn bộ lịch sử về 0 để xử lý đúng phần khởi động.
+
+   Chắp cặp tap đối xứng gộp hai phép nhân thành một. Đặt k là reg_tap. Với
+   k = 0..250, hai mẫu có cùng hệ số tại k và 502-k. RTL tính:
+
+     pair[k] = x[n-k] + x[n-(502-k)]
+     accL   += pair[k] * hL[k]
+     accH   += pair[k] * hH[k]
+
+   Ví dụ, k = 0 ghép x[n] với x[n-502], còn k = 250 ghép x[n-250] với
+   x[n-252]. Tap k = 251 là tâm, nên pair[251] chỉ lấy x[n-251] một lần.
+   Hai bộ nhân dùng chung pair[k] và reg_tap. LPF 4 kHz có tích bằng 0 trước
+   tap 227. Phần cứng vẫn giữ lịch chung, nên cả hai kết thúc cùng cạnh.
+
+   So với 503 phép nhân song song cho một FIR trực tiếp, lịch này dùng một
+   đường nhân-cộng tích lũy (MAC) cho mỗi LPF và chạy trong 252 clock. Đường
+   trễ dùng 503 x 24 = 12.072 bit lưu mẫu, viết theo kiểu thanh ghi dịch có reset.
+   Cách này dễ xem waveform. Fitter sẽ quyết định tài nguyên thực tế cho bộ
+   chọn tap, các thanh ghi và bộ nhân. Số DSP vật lý cần đọc từ báo cáo Quartus.
+
+   Máy trạng thái chạy theo lịch dưới đây. E0 là cạnh lên chấp nhận x[n].
+
+     Cạnh       Điều xảy ra
+     --------   ------------------------------------------------------------
+     E0         i_valid & o_ready, dịch mẫu vào, xóa hai tổng và chốt gain.
+     E1..E251   Cộng tích tap 0..250, mỗi cạnh một cặp đối xứng cho hai LPF.
+     E252       Cộng tap 251 đúng một lần, chuyển từ MAC sang SPLIT.
+     E253       Chốt ba band, bật band-valid và trở lại IDLE.
+     E254       Mixer chốt y[n] và bật o_valid. Có thể đồng thời nhận x[n+1].
+
+   Trễ thuật toán là 251 mẫu, khoảng 5,229 ms tại 48 kHz. Thời gian từ cạnh
+   nhận mẫu đến cạnh phát kết quả là 254 clock, khoảng 20,67 µs. Ngân sách
+   mỗi mẫu là 12.288.000 / 48.000 = 256 clock. Khi tích hợp TX, thời điểm
+   phát trên dây còn tùy cạnh TX chốt mẫu cho frame. Với cách đưa DDS vào
+   đúng E0 ở frame_start, TX có thể chốt kết quả tại frame_start kế tiếp
+   (E256). o_valid và o_sample xuất hiện ngay sau E254. Mạch đồng bộ cùng
+   clock có thể chốt chúng ở E255 khi o_valid đang cao.
+
+4. Biểu diễn fixed-point và tách band
+
+   Dữ liệu PCM 24 bit được mã bù hai với phạm vi -8.388.608 đến +8.388.607.
+   Bộ cộng hai mẫu mở rộng dấu lên 25 bit để tổng không tràn. Hệ số FIR là
+   số 18 bit Q1.17. Giá trị thực của hệ số là số nguyên bù hai chia cho 2^17.
+   accL, accH giữ 42 bit theo hệ số cố định. Cận trên của |acc| có thể xác
+   định bằng 2^23 * tổng |h[k]|. Tổng trị tuyệt đối hệ số nguyên lần lượt là
+   173.614 và 189.502 cho L và H. Cận lớn nhất sau khi cộng bias 65.536 vẫn
+   dưới 2^41, giới hạn của accumulator bù hai 42 bit.
+
+   Hàm tap_product lấy độ lớn của mẫu và hệ số, nhân rồi khôi phục dấu bằng
+   XOR hai bit dấu. Các bus RTL vẫn khai báo logic thông thường. Việc mở rộng
+   dấu, khôi phục dấu và giữ độ rộng được thể hiện trực tiếp trong phép tính.
+
+   Sau tap cuối, round_lpf tính cho từng tổng theo số có dấu:
+
+     L = (accL + 65.536) dịch phải số học 17 bit
+     H = (accH + 65.536) dịch phải số học 17 bit
+
+   Cộng nửa đơn vị trước khi dịch cho quy tắc làm tròn gần nhất, với điểm
+   đúng nửa đơn vị đi về phía dương. Kết quả giữ 26 bit, cùng đơn vị với PCM.
+   Sau khi tách band, cả ba giá trị vẫn giữ 26 bit và được đưa thẳng sang mixer.
+   Điều này tránh cắt mất giá trị trước khi ba nhánh được cộng lại.
+
+   Ví dụ kiểm tra từ vector impulse: x[0] = 4.194.304 và các mẫu sau bằng 0.
+   Tại n = 251, hL[251] = 1.372 và hH[251] = 21.836 ở dạng hệ số nguyên.
+   Vì 4.194.304 / 2^17 = 32, L = 43.904 và H = 698.752. Do đó bass = 43.904,
+   mid = 654.848, treble = 3.495.552. Tổng ba band chính xác là 4.194.304.
+
+5. m_lab3_eq_mix — gain, cộng và bão hòa
+
+   Ba đầu vào gain dùng mã 5 bit. Mã 0 là -12 dB, 12 là 0 dB và 24 là +12 dB.
+   Mã 25..31 rơi về 0 dB. Mỗi phần tử ROM gain là hệ số nguyên 18 bit Q4.14,
+   tính theo round(10^(dB/20) * 2^14) và khớp bảng gain_lut_q4_14.mem.
+   Ví dụ 0 dB có mã hệ số 0x04000 = 16.384, tương ứng nhân đúng 1.
+
+   Gain được chốt ở E0. Thay đổi mã sau E0 chỉ ảnh hưởng đến một mẫu được
+   nhận sau đó. Khi E254 vừa phát mẫu cũ vừa nhận mẫu mới, thanh ghi output
+   vẫn đọc giá trị gain cũ trước khi các phép gán nonblocking cập nhật gain.
+
+   Mỗi tích 26 x 18 bit được giữ đủ 44 bit. Ba tích được cộng trong 46 bit.
+   Mixer cộng bias 8.192 rồi dịch phải số học 14 bit một lần cho cả tổng:
+
+     y = sat24((gB * bass + gM * mid + gT * treble + 8.192) >>> 14)
+
+   Kiểm tra các bit [31:23] của giá trị đã dịch. Nếu chúng đều bằng bit dấu,
+   giá trị vừa 24 bit và mixer lấy [23:0]. Nếu không, dấu của giá trị đầy đủ
+   quyết định bão hòa tại 0x7FFFFF (+8.388.607) hoặc 0x800000 (-8.388.608).
+   o_valid đi kèm với o_sample và ba band trước gain. Dữ liệu giữ đến lần phát
+   tiếp theo. Đầu ra không có ready, nên khối sau phải lấy mỗi xung o_valid.
+
+6. Mô phỏng, điểm xem waveform và tài liệu gốc
+
+   Xcelium 20.09 so khớp cả ba band và PCM ra trên 103.424 mẫu qua 25 lượt
+   chạy. Kiểm tra cả gain tĩnh, quét gain theo từng mẫu, nhận mẫu mỗi 254 clock,
+   bão hòa dương/âm và reset giữa lúc MAC. Khi đổi phép trừ của nhánh treble
+   thành phép cộng trong một bản sao thử nghiệm, checker bắt lỗi tại mẫu
+   impulse 227. Bộ kiểm quy tắc VLSIT cho ba module báo 0 lỗi, 0 cảnh báo.
+   Yosys kiểm tra cấu trúc báo 0 vấn đề. Chưa có kết quả Fitter hoặc TimeQuest.
+
+   Từ LAB3/rtl_baseline, chạy toàn bộ mô phỏng:
+     xrun -64bit -f filelist.f sim/tb_lab3_eq.sv -top tb_lab3_eq
+
+   Xuất lab3_impulse.vcd cho ca impulse 0 dB:
+     xrun -64bit -access +r -f filelist.f sim/tb_lab3_eq.sv -top tb_lab3_eq +impulse_only +trace
+
+   Các tín hiệu nên xem theo thứ tự:
+     - i_valid, o_ready, w_accept để xác định E0.
+     - u_lab3_eq_split.reg_tap, w_pair, reg_acc_low, reg_acc_high cho lịch MAC.
+     - u_lab3_eq_split.w_low, w_high, w_center_sample, reg_band_valid tại E253.
+     - u_lab3_eq_mix.reg_gain_bass, reg_gain_mid, reg_gain_treble và w_sample.
+     - o_valid, o_sample, o_bass, o_mid, o_treble tại E254.
+
+   Tài liệu và RTL tham chiếu, theo đường dẫn tính từ thư mục LAB:
+     - 2025-02-06-DSPonFPGALab3.pdf
+     - LAB3/kiếntrúc_hệsố_LAB3.docx
+     - LAB3/handover/coeffs/eq_params.svh và gain_lut_q4_14.mem
+     - LAB3/python/golden_eq.py và LAB3/handover/vectors/README_vectors.txt
+     - filter/fir_baseline.sv, filter/fir_folded.sv, filter/fixed_point_saturate.sv
+     - wave_generator/00_src/DE10_Standard_golden_top.sv, i2s_tx_24bit.sv, wg.sdc
