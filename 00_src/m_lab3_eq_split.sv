@@ -4,7 +4,7 @@
  * AI Flow      : VLSIT RTL Generator AI Automation Flow
  * AI Flow Page : https://github.com/nguyenquanicd/VLSIT_RTL_Generator_AI_Model
  * Date         : 2026-12-03
- * Description  : Shared delay line and two symmetric FIRs for the three-band split.
+ * Description  : Shared delay line and four symmetric FIRs for the five-band split.
  */
 `timescale 1ns/1ps
 
@@ -20,14 +20,15 @@ module m_lab3_eq_split (
   output logic        o_ready,
   output logic        o_accept,
 
-  // Three pre-gain bands in PCM integer units, published together for one clock.
+  // Five pre-gain bands in PCM integer units, published together for one clock.
   output logic        o_band_valid,
   output logic [25:0] o_bass,
+  output logic [25:0] o_low_mid,
   output logic [25:0] o_mid,
+  output logic [25:0] o_high_mid,
   output logic [25:0] o_treble
 );
-  // Fixed handover coefficients. The packed tables hold tap 0 in the lowest 18 bits
-  // and tap 251 in the highest 18 bits. The upper cutoff kernel is already zero-padded.
+  // All four symmetric kernels share the same center tap after zero padding.
   `include "eq_params.svh"
 
   // IDLE accepts input, MAC visits taps 0 through 251, SPLIT publishes the bands.
@@ -41,29 +42,25 @@ module m_lab3_eq_split (
   split_type_def w_fsm_split_nxt_state;
 
   // After accepting x[n], delay[k] holds x[n-k] until the next acceptance.
-  // The tap counter and both accumulators belong to the sample in that snapshot.
+  // The tap counter and four accumulators belong to the sample in that snapshot.
   logic [EQ_W_IN-1:0] reg_delay [EQ_N_TAPS-1:0];
   logic [8:0] reg_tap;
-  logic [EQ_W_ACC-1:0] reg_acc_low;
-  logic [EQ_W_ACC-1:0] reg_acc_high;
+  logic [EQ_W_ACC-1:0] reg_acc [0:3];
+  logic [EQ_W_BAND-1:0] lpf [0:3];
 
   // Band registers present a coherent 26-bit two's-complement result to the mixer.
   logic reg_band_valid;
   logic [EQ_W_BAND-1:0] reg_bass;
+  logic [EQ_W_BAND-1:0] reg_low_mid;
   logic [EQ_W_BAND-1:0] reg_mid;
+  logic [EQ_W_BAND-1:0] reg_high_mid;
   logic [EQ_W_BAND-1:0] reg_treble;
 
-  // Two coefficient ROM views and the paired sample shared by both multipliers.
-  logic [EQ_W_COEF-1:0] w_coeff_low [EQ_N_UNIQUE-1:0];
-  logic [EQ_W_COEF-1:0] w_coeff_high [EQ_N_UNIQUE-1:0];
+  // Shared pre-adder feeds the 250, 600, 1600 and 4000 Hz MACs.
   logic [8:0] w_mirror_tap;
   logic [EQ_W_IN-1:0] w_left;
   logic [EQ_W_IN-1:0] w_right;
   logic [EQ_W_IN:0] w_pair;
-  logic [EQ_W_ACC-1:0] w_product_low;
-  logic [EQ_W_ACC-1:0] w_product_high;
-  logic [EQ_W_BAND-1:0] w_low;
-  logic [EQ_W_BAND-1:0] w_high;
   logic [EQ_W_BAND-1:0] w_center_sample;
 
   // Multiply the 25-bit paired sample by one 18-bit Q1.17 tap. Convert two's-complement
@@ -92,11 +89,25 @@ module m_lab3_eq_split (
     round_lpf = {biased[EQ_W_ACC-1], biased[EQ_W_ACC-1:EQ_F_COEF]};
   endfunction
 
-  // Unpack the symmetric half-kernels once at elaboration so reg_tap selects a tap.
-  for (genvar gen_idx = 0; gen_idx < EQ_N_UNIQUE; gen_idx++) begin : gen_coeff
-    // Map each fixed address to the corresponding packed ROM entry.
-    assign w_coeff_low[gen_idx] = EQ_LPF_BASS_FLAT[gen_idx*EQ_W_COEF +: EQ_W_COEF];
-    assign w_coeff_high[gen_idx] = EQ_LPF_TREBLE_FLAT[gen_idx*EQ_W_COEF +: EQ_W_COEF];
+  localparam logic [EQ_N_UNIQUE*EQ_W_COEF-1:0] KERNEL [0:3] =
+    '{EQ_LPF_0, EQ_LPF_1, EQ_LPF_2, EQ_LPF_3};
+
+  for (genvar lane = 0; lane < 4; lane++) begin : gen_lpf
+    wire [EQ_W_COEF-1:0] rom [0:EQ_N_UNIQUE-1];
+    for (genvar k = 0; k < EQ_N_UNIQUE; k++) begin : gen_coeff
+      assign rom[k] = KERNEL[lane][k * EQ_W_COEF +: EQ_W_COEF];
+    end
+    wire [EQ_W_COEF-1:0] coeff = rom[reg_tap[7:0]];
+    wire [EQ_W_ACC-1:0] product = tap_product(w_pair, coeff);
+    always_ff @(posedge i_clk_core, negedge i_rst_n_core) begin
+      if (!i_rst_n_core)
+        reg_acc[lane] <= '0;
+      else if (o_accept)
+        reg_acc[lane] <= '0;
+      else if (reg_fsm_split_current_state == ENUM_ST_MAC)
+        reg_acc[lane] <= reg_acc[lane] + product;
+    end
+    assign lpf[lane] = round_lpf(reg_acc[lane]);
   end
 
   // Ready is low during reset and while this block is processing a sample.
@@ -105,7 +116,9 @@ module m_lab3_eq_split (
   assign o_accept = i_valid & o_ready;
   assign o_band_valid = reg_band_valid;
   assign o_bass = reg_bass;
+  assign o_low_mid = reg_low_mid;
   assign o_mid = reg_mid;
+  assign o_high_mid = reg_high_mid;
   assign o_treble = reg_treble;
 
   // For k < 251, equal coefficients at k and 502-k let one product represent both taps.
@@ -117,16 +130,6 @@ module m_lab3_eq_split (
   // Sign-extend both PCM values before adding. A pair can exceed the 24-bit PCM range.
   assign w_pair = {w_left[EQ_W_IN-1], w_left} + {w_right[EQ_W_IN-1], w_right};
 
-  // The tap counter is bounded at 251, so its low eight bits cover both ROM addresses.
-  // For the high cutoff filter, taps before 227 belong to the zero padding.
-  assign w_product_low = tap_product(w_pair, w_coeff_low[reg_tap[7:0]]);
-  assign w_product_high = (reg_tap >= 9'(EQ_TREBLE_FIRST))
-                          ? tap_product(w_pair, w_coeff_high[reg_tap[7:0]]) : '0;
-
-  // L and H are independently rounded at the end of their convolutions. Extend the
-  // original center sample to the same 26-bit format before subtracting H.
-  assign w_low = round_lpf(reg_acc_low);
-  assign w_high = round_lpf(reg_acc_high);
   assign w_center_sample = {{(EQ_W_BAND-EQ_W_IN){reg_delay[EQ_D][EQ_W_IN-1]}}, reg_delay[EQ_D]};
 
   // Switch to SPLIT on the edge that adds the center product, E252. The output stage
@@ -166,39 +169,34 @@ module m_lab3_eq_split (
     end
   end
 
-  // Start both sums at zero on acceptance. E1 through E252 each add one product per
-  // LPF. On E252 the tap counter holds at 251 while both sums still add the center term.
+  // All four MACs use tap 0 through 251 over E1..E252.
   always_ff @(posedge i_clk_core, negedge i_rst_n_core) begin : p_ff_mac
-    if (!i_rst_n_core) begin
+    if (!i_rst_n_core)
       reg_tap <= '0;
-      reg_acc_low <= '0;
-      reg_acc_high <= '0;
-    end else if (o_accept) begin
+    else if (o_accept)
       reg_tap <= '0;
-      reg_acc_low <= '0;
-      reg_acc_high <= '0;
-    end else if (reg_fsm_split_current_state == ENUM_ST_MAC) begin
-      if (reg_tap != 9'(EQ_D))
-        reg_tap <= reg_tap + 9'd1;
-      reg_acc_low <= reg_acc_low + w_product_low;
-      reg_acc_high <= reg_acc_high + w_product_high;
-    end
+    else if (reg_fsm_split_current_state == ENUM_ST_MAC && reg_tap != 9'(EQ_D))
+      reg_tap <= reg_tap + 9'd1;
   end
 
-  // At E253 register L, H-L and x[n-251]-H at 26 bits. Their sum is the delayed input.
+  // E253: differences of the same rounded LPF values telescope to x[n-251].
   // Band-valid drops on the following edge, while the band data holds until replaced.
   always_ff @(posedge i_clk_core, negedge i_rst_n_core) begin : p_ff_bands
     if (!i_rst_n_core) begin
       reg_band_valid <= 1'b0;
       reg_bass <= '0;
+      reg_low_mid <= '0;
       reg_mid <= '0;
+      reg_high_mid <= '0;
       reg_treble <= '0;
     end else begin
       reg_band_valid <= (reg_fsm_split_current_state == ENUM_ST_SPLIT);
       if (reg_fsm_split_current_state == ENUM_ST_SPLIT) begin
-        reg_bass <= w_low;
-        reg_mid <= w_high - w_low;
-        reg_treble <= w_center_sample - w_high;
+        reg_bass <= lpf[0];
+        reg_low_mid <= lpf[1] - lpf[0];
+        reg_mid <= lpf[2] - lpf[1];
+        reg_high_mid <= lpf[3] - lpf[2];
+        reg_treble <= w_center_sample - lpf[3];
       end
     end
   end

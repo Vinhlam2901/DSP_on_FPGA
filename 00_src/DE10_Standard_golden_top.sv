@@ -1,7 +1,8 @@
 module DE10_Standard_golden_top #(
   parameter int PHASE_WIDTH = 10,
   parameter int DATA_WIDTH  = 24,
-  parameter bit LAB3_EQ_EN = 1'b0
+  parameter bit LAB3_EQ_EN = 1'b1,
+  parameter int SW_WAIT_CYCLES = 500_000
 )(
   input  logic        CLOCK_50,
   input  logic [3:0]  KEY,
@@ -25,19 +26,21 @@ module DE10_Standard_golden_top #(
   localparam logic [15:0]       MIN_FREQ = 16'd1;
   localparam logic [15:0]       DEF_FREQ = 16'd1000;
   localparam logic [8:0]        TW_1HZ   = 9'd350;
-  localparam logic [8:0]        SW_DEFAULT = {1'b0, 2'b00, 3'b000, 1'b0, 2'b01};
-  localparam int                PW_BUS = 16 + 2 + 9;
-  localparam int                SW_WAIT_CYCLES = 500_000;
-  localparam logic [PW_BUS-1:0] CFG_DEFAULT = {DEF_FREQ, 2'b11, SW_DEFAULT};
+  localparam logic [9:0] SW_DEFAULT = LAB3_EQ_EN ? 10'd0 : 10'd1;
+  localparam int PW_BUS = 16 + 2 + 5 + 10;
+  localparam logic [PW_BUS-1:0] CFG_DEFAULT = {DEF_FREQ, 2'b11, 5'b0, SW_DEFAULT};
+  logic [4:0] cut_mask, cut_12;
+  logic [9:0] switches_12;
+  logic eq_controls;
   logic [PW_BUS-1:0] par_src, cfg_hold, par_12;
   logic              cfg_req, cfg_ack, cfg_sent;
   (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
   logic [1:0]        req_sync, ack_sync, cfg50_reset_sr;
   logic              cfg50_n;
   (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
-  logic [8:0]        sw_meta, sw_sync;
-  logic [8:0]        sw_candidate, sw_stable;
-  logic [18:0]       sw_count;
+  logic [9:0]        sw_meta, sw_sync;
+  logic [9:0]        sw_candidate, sw_stable;
+  logic [$clog2(SW_WAIT_CYCLES+1)-1:0] sw_count;
   logic              clk_12M, pll_locked;
   logic              rst50_n;
   (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
@@ -98,9 +101,9 @@ module DE10_Standard_golden_top #(
   end
   assign rst12_n = rst12_sr[1];
 
-  button_debouncer db_down (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[1]), .btn_tick(btn_down_tick));
-  button_debouncer db_up   (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[2]), .btn_tick(btn_up_tick));
-  button_debouncer db_step (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[3]), .btn_tick(btn_step_tick));
+  button_debouncer #(.WAIT_CYCLES(SW_WAIT_CYCLES)) db_down (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[1]), .btn_tick(btn_down_tick));
+  button_debouncer #(.WAIT_CYCLES(SW_WAIT_CYCLES)) db_up   (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[2]), .btn_tick(btn_up_tick));
+  button_debouncer #(.WAIT_CYCLES(SW_WAIT_CYCLES)) db_step (.clk(CLOCK_50), .rst_n(rst50_n), .btn_in(KEY[3]), .btn_tick(btn_step_tick));
 
   always_ff @(posedge CLOCK_50 or negedge rst50_n) begin
     if (!rst50_n) mode_sr <= '0;
@@ -122,7 +125,7 @@ module DE10_Standard_golden_top #(
       freq_val <= DEF_FREQ;
       amp_ctrl <= 2'b11;
       step_idx <= 2'd0;
-    end else begin
+    end else if (!eq_controls) begin
       if (btn_step_tick) begin
         step_idx <= step_idx + 2'd1;
       end
@@ -175,7 +178,7 @@ module DE10_Standard_golden_top #(
       sw_meta <= SW_DEFAULT;
       sw_sync <= SW_DEFAULT;
     end else begin
-      sw_meta <= {SW[9], SW[3:2], SW[7:5], SW[8], SW[1:0]};
+      sw_meta <= SW;
       sw_sync <= sw_meta;
     end
   end
@@ -202,7 +205,22 @@ module DE10_Standard_golden_top #(
     end
   end
   assign cfg50_n = cfg50_reset_sr[1];
-  assign par_src = {freq_val, amp_ctrl, sw_stable};
+  // In EQ mode an enabled switch applies +6 dB by default. KEY1/KEY2
+  // remember cut/boost independently for each selected switch across bypass.
+  assign eq_controls = LAB3_EQ_EN && sw_stable[9];
+  always_ff @(posedge CLOCK_50 or negedge rst50_n) begin
+    if (!rst50_n)
+      cut_mask <= '0;
+    else if (eq_controls) begin
+      if (btn_step_tick)
+        cut_mask <= '0;
+      else if (btn_down_tick && !btn_up_tick)
+        cut_mask <= cut_mask | sw_stable[4:0];
+      else if (btn_up_tick && !btn_down_tick)
+        cut_mask <= cut_mask & ~sw_stable[4:0];
+    end
+  end
+  assign par_src = {freq_val, amp_ctrl, cut_mask, sw_stable};
   always_ff @(posedge CLOCK_50 or negedge cfg50_n) begin
     if (!cfg50_n) begin
       ack_sync <= '0;
@@ -239,7 +257,12 @@ module DE10_Standard_golden_top #(
       cfg_ack <= req_sync[1];
     end
   end
-  assign {freq_12, amp_12, filter_enable_12, filter_mode_12, wsel_12, noise_12, duty_12} = par_12;
+  assign {freq_12, amp_12, cut_12, switches_12} = par_12;
+  assign filter_enable_12 = switches_12[9];
+  assign noise_12 = switches_12[8];
+  assign wsel_12 = switches_12[7:5];
+  assign filter_mode_12 = switches_12[3:2];
+  assign duty_12 = switches_12[1:0];
 
   logic [31:0] tuning_word;
   always_ff @(posedge clk_12M or negedge rst12_n) begin
@@ -304,7 +327,10 @@ module DE10_Standard_golden_top #(
     .sample_valid ()
   );
 
-  lfsr_noise_gen #(.SEED(32'h1F2E_3D4C), .OUT_WIDTH(24)) line_noise_gen (
+  lfsr_noise_gen #(
+    .SEED(32'h1F2E_3D4C),
+    .OUT_WIDTH(24)
+  ) line_noise_gen (
     .i_clk       (clk_12M),
     .i_rst_n     (rst12_n),
     .i_en        (noise_12 && use_line),
@@ -333,9 +359,13 @@ module DE10_Standard_golden_top #(
     .clk(clk_12M), .rst_n(rst12_n), .sample_tick(frame_start),
     .mode(filter_mode_12), .x(dds_sample), .y(filtered_sample)
   );
+  generate
   if (LAB3_EQ_EN) begin : gen_lab3_eq
-    localparam logic [4:0] EQ_GAIN_UNITY = 5'd12;
-    localparam logic [4:0] EQ_GAIN_BOOST = 5'd18;
+    logic [4:0] gain_by_switch [0:4];
+    for (genvar idx = 0; idx < 5; idx++) begin : gen_gain
+      assign gain_by_switch[idx] = !switches_12[idx] ? 5'd12 :
+                                   (cut_12[idx] ? 5'd6 : 5'd18);
+    end
     logic eq_ready;
     logic eq_valid;
     logic [23:0] eq_sample;
@@ -350,19 +380,24 @@ module DE10_Standard_golden_top #(
       .i_valid       (frame_start),
       .i_sample      (dds_sample),
       .o_ready       (eq_ready),
-      .i_gain_bass   (filter_mode_12[1] ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
-      .i_gain_mid    (filter_mode_12[0] ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
-      .i_gain_treble (duty_12[1]        ? EQ_GAIN_BOOST : EQ_GAIN_UNITY),
+      .i_gain_bass     (gain_by_switch[3]),
+      .i_gain_low_mid  (gain_by_switch[0]),
+      .i_gain_mid      (gain_by_switch[2]),
+      .i_gain_high_mid (gain_by_switch[4]),
+      .i_gain_treble   (gain_by_switch[1]),
       .o_valid       (eq_valid),
       .o_sample      (eq_sample),
       .o_bass        (),
+      .o_low_mid     (),
       .o_mid         (),
+      .o_high_mid    (),
       .o_treble      ()
     );
     assign dac_sample = filter_enable_12 ? eq_sample : dds_sample;
   end else begin : gen_lab2_dac
     assign dac_sample = filter_enable_12 ? filtered_sample : dds_sample;
   end
+  endgenerate
 
   i2s_tx_24bit i2s_transmitter (
     .clk         (clk_12M),

@@ -26,32 +26,42 @@ module m_lab3_eq_mix #(
   // Accept arrives on the sample input handshake. Save the gains for that sample here.
   input  wire         i_accept,
   input  wire  [4:0]  i_gain_bass,
+  input  wire  [4:0]  i_gain_low_mid,
   input  wire  [4:0]  i_gain_mid,
+  input  wire  [4:0]  i_gain_high_mid,
   input  wire  [4:0]  i_gain_treble,
 
-  // Band-valid announces that all three pre-gain bands are ready for the same sample.
+  // Band-valid announces that all five pre-gain bands are ready for the same sample.
   input  wire         i_band_valid,
   input  wire  [25:0] i_bass,
+  input  wire  [25:0] i_low_mid,
   input  wire  [25:0] i_mid,
+  input  wire  [25:0] i_high_mid,
   input  wire  [25:0] i_treble,
 
   // PCM output and the bands that produced it, registered together at the next edge.
   output logic        o_valid,
   output logic [23:0] o_sample,
   output logic [25:0] o_bass,
+  output logic [25:0] o_low_mid,
   output logic [25:0] o_mid,
+  output logic [25:0] o_high_mid,
   output logic [25:0] o_treble
 );
   // Store coefficients, in Q4.14, for the sample in flight.
   logic [17:0] reg_gain_bass;
+  logic [17:0] reg_gain_low_mid;
   logic [17:0] reg_gain_mid;
+  logic [17:0] reg_gain_high_mid;
   logic [17:0] reg_gain_treble;
 
   // The output registers hold the last result. Only reg_valid is a one-clock pulse.
   logic reg_valid;
   logic [23:0] reg_sample;
   logic [25:0] reg_bass;
+  logic [25:0] reg_low_mid;
   logic [25:0] reg_mid;
+  logic [25:0] reg_high_mid;
   logic [25:0] reg_treble;
 
   // Full-width sum and bias preserve the sign and the fraction until final rounding.
@@ -89,9 +99,12 @@ module m_lab3_eq_mix #(
     gain_product = band[25] ? -{2'b00, product_mag} : {2'b00, product_mag};
   endfunction
 
-  // Sum the three products at their common 2^14 scale before any rounding or clipping.
-  // Two extra bits above the 44-bit product width allow the three terms to accumulate.
-  assign w_sum = gain_product(i_bass, reg_gain_bass) + gain_product(i_mid, reg_gain_mid)
+  // Sum the five products at their common 2^14 scale before any rounding or clipping.
+  // Each gain is below 2^16, so five signed products fit in 46 bits.
+  assign w_sum = gain_product(i_bass, reg_gain_bass)
+                 + gain_product(i_low_mid, reg_gain_low_mid)
+                 + gain_product(i_mid, reg_gain_mid)
+                 + gain_product(i_high_mid, reg_gain_high_mid)
                  + gain_product(i_treble, reg_gain_treble);
   // Add 2^13 before dropping the 14 fractional bits. Bit 45 remains the signed result's
   // sign in bit 31 after the slice, which implements the arithmetic right shift.
@@ -107,7 +120,9 @@ module m_lab3_eq_mix #(
   assign o_valid = reg_valid;
   assign o_sample = reg_sample;
   assign o_bass = reg_bass;
+  assign o_low_mid = reg_low_mid;
   assign o_mid = reg_mid;
+  assign o_high_mid = reg_high_mid;
   assign o_treble = reg_treble;
 
   // Decode and latch each gain at E0. If a new sample is accepted on the same edge that
@@ -116,11 +131,15 @@ module m_lab3_eq_mix #(
   always_ff @(posedge i_clk_core, negedge i_rst_n_core) begin : p_ff_gain
     if (!i_rst_n_core) begin
       reg_gain_bass <= '0;
+      reg_gain_low_mid <= '0;
       reg_gain_mid <= '0;
+      reg_gain_high_mid <= '0;
       reg_gain_treble <= '0;
     end else if (i_accept) begin
       reg_gain_bass <= gain_for_idx(i_gain_bass);
+      reg_gain_low_mid <= gain_for_idx(i_gain_low_mid);
       reg_gain_mid <= gain_for_idx(i_gain_mid);
+      reg_gain_high_mid <= gain_for_idx(i_gain_high_mid);
       reg_gain_treble <= gain_for_idx(i_gain_treble);
     end
   end
@@ -132,14 +151,18 @@ module m_lab3_eq_mix #(
       reg_valid <= 1'b0;
       reg_sample <= '0;
       reg_bass <= '0;
+      reg_low_mid <= '0;
       reg_mid <= '0;
+      reg_high_mid <= '0;
       reg_treble <= '0;
     end else begin
       reg_valid <= i_band_valid;
       if (i_band_valid) begin
         reg_sample <= w_sample;
         reg_bass <= i_bass;
+        reg_low_mid <= i_low_mid;
         reg_mid <= i_mid;
+        reg_high_mid <= i_high_mid;
         reg_treble <= i_treble;
       end
     end
